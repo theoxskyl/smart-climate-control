@@ -11,6 +11,21 @@ import homeassistant.helpers.config_validation as cv
 
 from .const import (
     DOMAIN,
+    CONF_ALLOWED_MODES,
+    ALLOWED_BOTH,
+    ALLOWED_COOL,
+    ALLOWED_HEAT,
+    CONF_AI_MODE,
+    AI_MODE_OFF,
+    AI_MODE_ADVISORY,
+    AI_MODE_CONTROL,
+    CONF_OPENAI_API_KEY,
+    CONF_OPENAI_MODEL,
+    CONF_AI_INTERVAL,
+    CONF_AI_HISTORY_HOURS,
+    DEFAULT_OPENAI_MODEL,
+    DEFAULT_AI_INTERVAL,
+    DEFAULT_AI_HISTORY_HOURS,
     CONF_HEAT_PUMP,
     CONF_ROOM_SENSOR,
     CONF_OUTSIDE_SENSOR,
@@ -23,6 +38,7 @@ from .const import (
     CONF_COMFORT_TEMP,
     CONF_ECO_TEMP,
     CONF_BOOST_TEMP,
+    CONF_COOLING_TEMP,
     CONF_DEADBAND_BELOW,
     CONF_DEADBAND_ABOVE,
     CONF_MAX_HOUSE_TEMP,
@@ -32,6 +48,7 @@ from .const import (
     DEFAULT_COMFORT_TEMP,
     DEFAULT_ECO_TEMP,
     DEFAULT_BOOST_TEMP,
+    DEFAULT_COOLING_TEMP,
     DEFAULT_DEADBAND,
     DEFAULT_MAX_HOUSE_TEMP,
     DEFAULT_WEATHER_COMP_FACTOR,
@@ -40,6 +57,17 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+MODES = [ALLOWED_BOTH, ALLOWED_HEAT, ALLOWED_COOL]
+AI_MODES = [AI_MODE_OFF, AI_MODE_ADVISORY, AI_MODE_CONTROL]
+
+
+def _choice(key, options):
+    """Dropdown whose labels come from the translation files."""
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(options=options, translation_key=key)
+    )
+
 
 class SmartClimateConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Smart Climate Control."""
@@ -81,6 +109,7 @@ class SmartClimateConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_ROOM_SENSOR): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
                 ),
+                vol.Required(CONF_ALLOWED_MODES, default=ALLOWED_BOTH): _choice(CONF_ALLOWED_MODES, MODES),
                 vol.Optional(CONF_OUTSIDE_SENSOR): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
                 ),
@@ -174,75 +203,120 @@ class SmartClimateOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self, config_entry):
         """Initialize options flow."""
-        self.config_entry = config_entry
+        # Not "config_entry": that is a read-only property in recent HA
+        self._entry = config_entry
 
     async def async_step_init(self, user_input: Optional[Dict[str, Any]] = None):
         """Manage the options."""
         if user_input is not None:
+            # An emptied selector is omitted from the input; store it as None
+            # so that it overrides the value chosen at setup.
+            user_input.setdefault(CONF_SCHEDULE_ENTITY, None)
+            user_input.setdefault(CONF_OPENAI_API_KEY, "")
             return self.async_create_entry(title="", data=user_input)
+
+        options = self._entry.options
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {}).get("coordinator")
+
+        def current_temp(key, default):
+            if coordinator:
+                return getattr(coordinator, key)
+            return options.get(key, self._entry.data.get(key, default))
+
+        schedule = options.get(CONF_SCHEDULE_ENTITY, self._entry.data.get(CONF_SCHEDULE_ENTITY))
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({
+                vol.Required(
+                    CONF_ALLOWED_MODES,
+                    default=options.get(CONF_ALLOWED_MODES, self._entry.data.get(CONF_ALLOWED_MODES, ALLOWED_BOTH))
+                ): _choice(CONF_ALLOWED_MODES, MODES),
                 vol.Optional(
                     CONF_COMFORT_TEMP,
-                    default=self.config_entry.options.get(CONF_COMFORT_TEMP, DEFAULT_COMFORT_TEMP)
+                    default=current_temp(CONF_COMFORT_TEMP, DEFAULT_COMFORT_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=16, max=25, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_ECO_TEMP,
-                    default=self.config_entry.options.get(CONF_ECO_TEMP, DEFAULT_ECO_TEMP)
+                    default=current_temp(CONF_ECO_TEMP, DEFAULT_ECO_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=16, max=25, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_BOOST_TEMP,
-                    default=self.config_entry.options.get(CONF_BOOST_TEMP, DEFAULT_BOOST_TEMP)
+                    default=current_temp(CONF_BOOST_TEMP, DEFAULT_BOOST_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=16, max=25, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
+                    CONF_COOLING_TEMP,
+                    default=current_temp(CONF_COOLING_TEMP, DEFAULT_COOLING_TEMP)
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=18, max=28, step=0.5, mode="slider", unit_of_measurement="°C")
+                ),
+                vol.Optional(
                     CONF_DEADBAND_BELOW,
-                    default=self.config_entry.options.get(CONF_DEADBAND_BELOW, DEFAULT_DEADBAND)
+                    default=options.get(CONF_DEADBAND_BELOW, DEFAULT_DEADBAND)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=0.1, max=2, step=0.1, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_DEADBAND_ABOVE,
-                    default=self.config_entry.options.get(CONF_DEADBAND_ABOVE, DEFAULT_DEADBAND)
+                    default=options.get(CONF_DEADBAND_ABOVE, DEFAULT_DEADBAND)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=0.1, max=2, step=0.1, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_MAX_HOUSE_TEMP,
-                    default=self.config_entry.options.get(CONF_MAX_HOUSE_TEMP, DEFAULT_MAX_HOUSE_TEMP)
+                    default=options.get(CONF_MAX_HOUSE_TEMP, DEFAULT_MAX_HOUSE_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=20, max=30, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_WEATHER_COMP_FACTOR,
-                    default=self.config_entry.options.get(CONF_WEATHER_COMP_FACTOR, DEFAULT_WEATHER_COMP_FACTOR)
+                    default=options.get(CONF_WEATHER_COMP_FACTOR, DEFAULT_WEATHER_COMP_FACTOR)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=0, max=1, step=0.1, mode="slider")
                 ),
                 vol.Optional(
                     CONF_MAX_COMP_TEMP,
-                    default=self.config_entry.options.get(CONF_MAX_COMP_TEMP, DEFAULT_MAX_COMP_TEMP)
+                    default=options.get(CONF_MAX_COMP_TEMP, DEFAULT_MAX_COMP_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=20, max=30, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_MIN_COMP_TEMP,
-                    default=self.config_entry.options.get(CONF_MIN_COMP_TEMP, DEFAULT_MIN_COMP_TEMP)
+                    default=options.get(CONF_MIN_COMP_TEMP, DEFAULT_MIN_COMP_TEMP)
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=14, max=20, step=0.5, mode="slider", unit_of_measurement="°C")
                 ),
                 vol.Optional(
                     CONF_SCHEDULE_ENTITY,
-                    default=self.config_entry.data.get(CONF_SCHEDULE_ENTITY) or self.config_entry.options.get(CONF_SCHEDULE_ENTITY)
+                    description={"suggested_value": schedule}
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="schedule")
+                ),
+                vol.Required(
+                    CONF_AI_MODE, default=options.get(CONF_AI_MODE, AI_MODE_OFF)
+                ): _choice(CONF_AI_MODE, AI_MODES),
+                vol.Optional(
+                    CONF_OPENAI_API_KEY,
+                    description={"suggested_value": options.get(CONF_OPENAI_API_KEY, "")}
+                ): selector.TextSelector(selector.TextSelectorConfig(type="password")),
+                vol.Optional(
+                    CONF_OPENAI_MODEL, default=options.get(CONF_OPENAI_MODEL, DEFAULT_OPENAI_MODEL)
+                ): str,
+                vol.Optional(
+                    CONF_AI_INTERVAL, default=options.get(CONF_AI_INTERVAL, DEFAULT_AI_INTERVAL)
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=5, max=60, step=5, mode="slider", unit_of_measurement="min")
+                ),
+                vol.Optional(
+                    CONF_AI_HISTORY_HOURS, default=options.get(CONF_AI_HISTORY_HOURS, DEFAULT_AI_HISTORY_HOURS)
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=6, max=168, step=6, mode="slider", unit_of_measurement="h")
                 ),
             }),
         )

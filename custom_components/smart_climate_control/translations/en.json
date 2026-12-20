@@ -13,7 +13,8 @@
           "door_sensor": "Door Sensor (optional)",
           "heat_pump_contact": "Heat Pump Contact Sensor (optional - recommended for IR/SmartIR devices)",
           "presence_tracker": "Presence Tracker (optional)",
-          "schedule_entity": "Heating Schedule (optional)"
+          "schedule_entity": "Heating Schedule (optional)",
+          "allowed_modes": "Allowed modes"
         }
       },
       "options": {
@@ -40,7 +41,8 @@
     "error": {
       "cannot_connect": "Failed to connect",
       "invalid_auth": "Invalid authentication",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "entity_not_found": "Entity not found"
     },
     "abort": {
       "already_configured": "Device is already configured"
@@ -61,8 +63,30 @@
           "weather_comp_factor": "Weather Compensation Factor",
           "max_comp_temp": "Max Compensated Temperature (°C)",
           "min_comp_temp": "Min Compensated Temperature (°C)",
-          "schedule_entity": "Heating Schedule (optional)"
+          "schedule_entity": "Heating Schedule (optional)",
+          "allowed_modes": "Allowed modes",
+          "ai_mode": "AI (OpenAI)",
+          "openai_api_key": "OpenAI API key",
+          "openai_model": "OpenAI model",
+          "ai_interval": "Ask the AI every",
+          "ai_history_hours": "Sensor history sent to the AI"
         }
+      }
+    }
+  },
+  "selector": {
+    "allowed_modes": {
+      "options": {
+        "both": "Heating and cooling",
+        "heat": "Heating only",
+        "cool": "Cooling only"
+      }
+    },
+    "ai_mode": {
+      "options": {
+        "off": "Off",
+        "advisory": "Advisory (suggest only)",
+        "control": "Control (decides on/off)"
       }
     }
   }

@@ -29,3 +29,22 @@ DEFAULT_MAX_HOUSE_TEMP = 25.0
 DEFAULT_WEATHER_COMP_FACTOR = 0.5
 DEFAULT_MAX_COMP_TEMP = 25.0
 DEFAULT_MIN_COMP_TEMP = 16.0
+
+CONF_ALLOWED_MODES = "allowed_modes"
+ALLOWED_HEAT = "heat"
+ALLOWED_COOL = "cool"
+ALLOWED_BOTH = "both"
+
+CONF_AI_MODE = "ai_mode"
+AI_MODE_OFF = "off"
+AI_MODE_ADVISORY = "advisory"
+AI_MODE_CONTROL = "control"
+CONF_OPENAI_API_KEY = "openai_api_key"
+CONF_OPENAI_MODEL = "openai_model"
+CONF_AI_INTERVAL = "ai_interval"
+CONF_AI_HISTORY_HOURS = "ai_history_hours"
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+DEFAULT_AI_INTERVAL = 15
+DEFAULT_AI_HISTORY_HOURS = 24
+# The AI cannot switch on/off once the room is this far past the target
+AI_SAFETY_MARGIN = 1.5

@@ -1,6 +1,7 @@
 import logging
 
 from homeassistant.components.sensor import (
+    SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
@@ -25,6 +26,9 @@ async def async_setup_entry(
         SmartClimateStatusSensor(coordinator, config_entry),
         SmartClimateModeSensor(coordinator, config_entry),
         SmartClimateTargetSensor(coordinator, config_entry),
+        SmartClimateLastOnSensor(coordinator, config_entry),
+        SmartClimateRuntimeSensor(coordinator, config_entry),
+        SmartClimateAISensor(coordinator, config_entry),
         # Removed SmartClimateControlledEntitySensor - not providing useful info
     ]
     
@@ -162,3 +166,64 @@ class SmartClimateTargetSensor(SmartClimateBaseSensor):
         else:
             return self.coordinator.schedule_mode
 
+
+class SmartClimateLastOnSensor(SmartClimateBaseSensor):
+    """When the heat pump last turned on, with the recent on/off log."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:history"
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry, "last_on", "Last turned on")
+
+    @property
+    def native_value(self):
+        return self.coordinator.log.last_turned_on
+
+    @property
+    def extra_state_attributes(self):
+        return {"events": self.coordinator.log.recent(20)}
+
+
+class SmartClimateRuntimeSensor(SmartClimateBaseSensor):
+    """Hours the heat pump ran during the last 24 hours."""
+
+    _attr_icon = "mdi:timer-outline"
+    _attr_native_unit_of_measurement = "h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry, "runtime_24h", "Runtime 24h")
+
+    @property
+    def native_value(self):
+        return self.coordinator.log.hours_on(24)
+
+
+class SmartClimateAISensor(SmartClimateBaseSensor):
+    """Latest OpenAI decision."""
+
+    _attr_icon = "mdi:creation"
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry, "ai", "AI decision")
+
+    @property
+    def native_value(self):
+        ai = self.coordinator.ai
+        if ai.mode == "off":
+            return "disabled"
+        if ai.error:
+            return "error"
+        return ai.decision["action"] if ai.decision else "waiting"
+
+    @property
+    def extra_state_attributes(self):
+        ai = self.coordinator.ai
+        decision = ai.decision or {}
+        return {
+            "ai_mode": ai.mode,
+            "reason": decision.get("reason"),
+            "decided_at": decision.get("time"),
+            "error": ai.error,
+        }

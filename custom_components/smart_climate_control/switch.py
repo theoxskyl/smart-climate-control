@@ -3,6 +3,7 @@ import logging
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
@@ -99,8 +100,8 @@ class SmartClimateOverrideSwitch(SmartClimateBaseSwitch):
 
     @property
     def available(self):
-        """Always available - shows current state even when smart control disabled."""
-        return True
+        """Heating only: unavailable in a cooling only setup."""
+        return self.coordinator.mode_allowed("heat")
 
     @property
     def extra_state_attributes(self):
@@ -124,15 +125,19 @@ class SmartClimateOverrideSwitch(SmartClimateBaseSwitch):
 
     async def async_turn_on(self, **kwargs):
         """Enable force comfort mode."""
+        if not self.coordinator.mode_allowed("heat"):
+            raise HomeAssistantError("This setup is cooling only")
         # Switch to heating mode and enable force comfort
         self.coordinator.current_hvac_mode = "heat"
         self.coordinator.override_mode = True
         self.coordinator.force_eco_mode = False
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()
 
     async def async_turn_off(self, **kwargs):
         """Disable force comfort mode."""
         self.coordinator.override_mode = False
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()
 
 
@@ -151,8 +156,8 @@ class SmartClimateForceEcoSwitch(SmartClimateBaseSwitch):
 
     @property
     def available(self):
-        """Always available - shows current state even when smart control disabled."""
-        return True
+        """Heating only: unavailable in a cooling only setup."""
+        return self.coordinator.mode_allowed("heat")
 
     @property
     def extra_state_attributes(self):
@@ -176,15 +181,19 @@ class SmartClimateForceEcoSwitch(SmartClimateBaseSwitch):
 
     async def async_turn_on(self, **kwargs):
         """Enable force eco mode."""
+        if not self.coordinator.mode_allowed("heat"):
+            raise HomeAssistantError("This setup is cooling only")
         # Switch to heating mode and enable force eco
         self.coordinator.current_hvac_mode = "heat"
         self.coordinator.force_eco_mode = True
         self.coordinator.override_mode = False
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()
 
     async def async_turn_off(self, **kwargs):
         """Disable force eco mode."""
         self.coordinator.force_eco_mode = False
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()
 
 
@@ -203,8 +212,8 @@ class SmartClimateForceCoolingSwitch(SmartClimateBaseSwitch):
 
     @property
     def available(self):
-        """Always available - shows current state even when smart control disabled."""
-        return True
+        """Only meaningful when both heating and cooling are allowed."""
+        return self.coordinator.allowed_modes == "both"
 
     @property
     def extra_state_attributes(self):
@@ -226,11 +235,14 @@ class SmartClimateForceCoolingSwitch(SmartClimateBaseSwitch):
 
     async def async_turn_on(self, **kwargs):
         """Enable cooling mode."""
+        if not self.coordinator.mode_allowed("cool"):
+            raise HomeAssistantError("This setup is heating only")
         _LOGGER.info("Force Cooling: Switching to cooling mode")
         # Switch to cooling mode and clear heating force modes
         self.coordinator.current_hvac_mode = "cool"
         self.coordinator.override_mode = False
         self.coordinator.force_eco_mode = False
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()
 
     async def async_turn_off(self, **kwargs):
@@ -238,4 +250,5 @@ class SmartClimateForceCoolingSwitch(SmartClimateBaseSwitch):
         _LOGGER.info("Force Cooling: Switching back to heating mode")
         # Switch back to heating mode (auto)
         self.coordinator.current_hvac_mode = "heat"
+        await self.coordinator.async_save_state()
         await self.coordinator.async_update()

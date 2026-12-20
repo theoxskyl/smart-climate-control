@@ -54,6 +54,11 @@ class SmartClimateTemperatureNumber(NumberEntity):
         self._attr_icon = "mdi:thermometer" if temp_type != "cooling" else "mdi:snowflake-thermometer"
 
     @property
+    def available(self):
+        """Unavailable for a mode that is not allowed."""
+        return self.coordinator.mode_allowed("cool" if self._temp_type == "cooling" else "heat")
+
+    @property
     def native_value(self):
         """Return the current value."""
         if self._temp_type == "comfort":
@@ -78,11 +83,6 @@ class SmartClimateTemperatureNumber(NumberEntity):
             self.coordinator.cooling_temp = value
         
         # Save to storage
-        await self.coordinator.store.async_save({
-            "comfort_temp": self.coordinator.comfort_temp,
-            "eco_temp": self.coordinator.eco_temp,
-            "boost_temp": self.coordinator.boost_temp,
-            "cooling_temp": self.coordinator.cooling_temp,
-        })
+        await self.coordinator.async_save_state()
         
         await self.coordinator.async_update()

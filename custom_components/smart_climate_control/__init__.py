@@ -14,14 +14,19 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
+from .ai import AIAdvisor
+from .event_log import EventLog
 from .const import (
     DOMAIN,
+    CONF_ALLOWED_MODES,
+    ALLOWED_BOTH,
     CONF_HEAT_PUMP,
     CONF_ROOM_SENSOR,
     CONF_OUTSIDE_SENSOR,
@@ -71,7 +76,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await _setup_device_links(hass, entry)
     await async_setup_services(hass)
+
+    # The heat pump may have changed while Home Assistant was not running
+    await coordinator.log.async_observe(
+        hass.states.get(coordinator.heat_pump_entity_id), "external", "state at startup"
+    )
     
+    entry.async_on_unload(
+        async_track_state_change_event(
+            hass, [coordinator.heat_pump_entity_id], coordinator.async_heat_pump_changed
+        )
+    )
+
     entry.async_on_unload(
         async_track_time_interval(
             hass, coordinator.async_update, timedelta(seconds=60)
@@ -101,7 +117,7 @@ async def _setup_device_links(hass: HomeAssistant, entry: ConfigEntry) -> None:
     heat_pump_entity = entity_reg.async_get(heat_pump_entity_id)
     
     if not heat_pump_entity:
-        _LOGGER.error(f"Heat pump entity {heat_pump_entity_id} not found in entity registry")
+        _LOGGER.debug(f"Heat pump entity {heat_pump_entity_id} not in entity registry, not linking")
         return
     
     _LOGGER.info(f"Found heat pump entity: {heat_pump_entity_id}, current device: {heat_pump_entity.device_id}")
@@ -159,6 +175,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             coordinator.force_eco_mode = call.data.get("enable", True)
             if coordinator.force_eco_mode:
                 coordinator.force_comfort_mode = False
+            await coordinator.async_save_state()
             await coordinator.async_update()
     
     async def handle_force_comfort(call: ServiceCall) -> None:
@@ -168,6 +185,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             coordinator.force_comfort_mode = call.data.get("enable", True)
             if coordinator.force_comfort_mode:
                 coordinator.force_eco_mode = False
+            await coordinator.async_save_state()
             await coordinator.async_update()
     
     async def handle_reset_temperatures(call: ServiceCall) -> None:
@@ -205,10 +223,15 @@ class SmartClimateCoordinator:
         self.sleep_mode_active = False
         self.debug_text = "System initializing..."
         self.smart_control_active = False
-        
+        self.heat_pump_missing = False
+        self.last_command = None  # (action, source, reason, time), for the log
+        self.ai = AIAdvisor(self)
+        self.log = EventLog(self)
+
         self.last_sent_action = None
         self.last_sent_temperature = None
         self.last_sent_hvac_mode = None
+        self.last_seen_state = None  # heat pump state right after our last command
         
         # Temperature settings
         self.comfort_temp = self.config.get(CONF_COMFORT_TEMP, DEFAULT_COMFORT_TEMP)
@@ -216,7 +239,9 @@ class SmartClimateCoordinator:
         self.boost_temp = self.config.get(CONF_BOOST_TEMP, DEFAULT_BOOST_TEMP)
         self.cooling_temp = self.config.get(CONF_COOLING_TEMP, DEFAULT_COOLING_TEMP)
         
-        self.entry.add_update_listener(self.async_options_updated)
+        self.entry.async_on_unload(
+            self.entry.add_update_listener(self.async_options_updated)
+        )
     
     def _get_config_value(self, key: str, default: Any) -> Any:
         """Get value from options (preferred) or config (fallback)."""
@@ -253,25 +278,118 @@ class SmartClimateCoordinator:
         """Handle options update."""
         if DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:
             coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-            # Update cooling_temp from options if it exists
-            coordinator.cooling_temp = coordinator._get_config_value(CONF_COOLING_TEMP, DEFAULT_COOLING_TEMP)
+            # Apply only the temperatures present in options; the form is
+            # pre-filled with the current values, so untouched ones are kept.
+            for key in (CONF_COMFORT_TEMP, CONF_ECO_TEMP, CONF_BOOST_TEMP, CONF_COOLING_TEMP):
+                if key in entry.options:
+                    setattr(coordinator, key, entry.options[key])
+            await coordinator.async_save_state()
+            coordinator.ai.reset()
             await coordinator.async_update()
     
     async def async_initialize(self) -> None:
         """Initialize the coordinator."""
         stored_data = await self.store.async_load()
+        await self.log.async_load()
         if stored_data:
             self.comfort_temp = stored_data.get("comfort_temp", self.comfort_temp)
             self.eco_temp = stored_data.get("eco_temp", self.eco_temp)
             self.boost_temp = stored_data.get("boost_temp", self.boost_temp)
             self.cooling_temp = stored_data.get("cooling_temp", self.cooling_temp)
             self.smart_control_enabled = stored_data.get("smart_control_enabled", True)
+            self.current_hvac_mode = stored_data.get("hvac_mode", "heat")
+            self.override_mode = stored_data.get("override_mode", False)
+            self.force_eco_mode = stored_data.get("force_eco_mode", False)
+            self.force_comfort_mode = stored_data.get("force_comfort_mode", False)
             
         _LOGGER.info(f"Smart Climate Control initialized - enabled: {self.smart_control_enabled}")
     
+    async def async_save_state(self) -> None:
+        """Persist everything that must survive a restart."""
+        await self.store.async_save({
+            "comfort_temp": self.comfort_temp,
+            "eco_temp": self.eco_temp,
+            "boost_temp": self.boost_temp,
+            "cooling_temp": self.cooling_temp,
+            "smart_control_enabled": self.smart_control_enabled,
+            "hvac_mode": self.current_hvac_mode,
+            "override_mode": self.override_mode,
+            "force_eco_mode": self.force_eco_mode,
+            "force_comfort_mode": self.force_comfort_mode,
+        })
+    
+    @property
+    def allowed_modes(self) -> str:
+        return self._get_config_value(CONF_ALLOWED_MODES, ALLOWED_BOTH)
+
+    def mode_allowed(self, mode: str) -> bool:
+        return self.allowed_modes in (ALLOWED_BOTH, mode)
+
+    def _enforce_allowed_mode(self) -> None:
+        if not self.mode_allowed(self.current_hvac_mode):
+            self.current_hvac_mode = self.allowed_modes
+            self.current_action = "off"
+        if self.current_hvac_mode == "cool":
+            self.override_mode = False
+            self.force_eco_mode = False
+
+    def _heat_pump_available(self) -> bool:
+        """Report a missing heat pump once, not on every cycle."""
+        if self.hass.states.get(self.heat_pump_entity_id):
+            if self.heat_pump_missing:
+                _LOGGER.info(f"Heat pump entity {self.heat_pump_entity_id} is now available")
+                self.heat_pump_missing = False
+            return True
+        # During startup other integrations may simply not be loaded yet
+        if not self.heat_pump_missing and self.hass.is_running:
+            _LOGGER.warning(
+                f"Heat pump entity {self.heat_pump_entity_id} not found, "
+                "waiting for it. Check that the entity exists."
+            )
+            self.heat_pump_missing = True
+        self.current_action = "off"
+        self.debug_text = f"Waiting for {self.heat_pump_entity_id}"
+        return False
+
+    def _command_info(self, action: str) -> tuple[str, str]:
+        """Who caused a change to `action`: a recent command of ours, or not."""
+        if self.last_command:
+            sent_action, source, reason, when = self.last_command
+            if sent_action == action and dt_util.utcnow() - when < timedelta(minutes=2):
+                return source, reason
+        return "external", "changed outside Smart Climate"
+
+    async def async_heat_pump_changed(self, event) -> None:
+        """Log every on/off change, whoever made it."""
+        state = event.data.get("new_state")
+        if state:
+            action = "off" if state.state == "off" else "on"
+            await self.log.async_observe(state, *self._command_info(action))
+
+    def _ask_ai(self, room_temp, outside_temp, target) -> None:
+        self.ai.maybe_refresh({
+            "local_time": dt_util.now().strftime("%A %H:%M"),
+            "mode": self.current_hvac_mode,
+            "heat_pump_is": self.current_action,
+            "room_temperature": room_temp,
+            "target_temperature": target,
+            "outside_temperature": outside_temp,
+            "schedule": self.schedule_mode,
+            "sleeping": self.sleep_mode_active,
+            "hours_on_last_24h": self.log.hours_on(),
+            "recent_events": [
+                {k: e[k] for k in ("time", "action", "mode")} for e in self.log.recent(10)
+            ],
+        })
+
     async def async_update(self, now=None) -> None:
         """Update climate control logic."""
         try:
+            self._enforce_allowed_mode()
+
+            if not self._heat_pump_available():
+                return
+
             if not self.smart_control_enabled:
                 if self.smart_control_active:
                     await self._release_control()
@@ -296,7 +414,12 @@ class SmartClimateCoordinator:
                 await self._check_sleep_status()
                 await self._check_schedule_status()
                 base_temp = self._determine_base_temperature()
-                
+                self._ask_ai(
+                    room_temp,
+                    outside_temp if self.config.get(CONF_OUTSIDE_SENSOR) else None,
+                    base_temp,
+                )
+
                 action, temperature, reason = await self._calculate_heating_control(
                     room_temp, outside_temp, avg_house_temp, base_temp, door_open
                 )
@@ -320,6 +443,11 @@ class SmartClimateCoordinator:
             # For COOLING mode - simplified logic
             else:  # cooling
                 base_temp = self.cooling_temp
+                self._ask_ai(
+                    room_temp,
+                    await self._get_sensor_value(self.config.get(CONF_OUTSIDE_SENSOR)),
+                    base_temp,
+                )
                 action, temperature, reason = await self._calculate_cooling_control(
                     room_temp, base_temp, door_open
                 )
@@ -332,6 +460,12 @@ class SmartClimateCoordinator:
             self.current_action = action
             
             # Control heat pump
+            self.last_command = (
+                action,
+                "ai" if reason.startswith("AI:") else "rules",
+                reason.removeprefix("AI: "),
+                dt_util.utcnow(),
+            )
             await self._control_heat_pump_directly(action, temperature, self.current_hvac_mode)
             
             # Verify it's running (if contact sensor configured)
@@ -394,7 +528,7 @@ class SmartClimateCoordinator:
     
     async def _check_schedule_status(self) -> None:
         """Check schedule entity for current mode (heating only)."""
-        schedule_entity = self.entry.options.get(CONF_SCHEDULE_ENTITY) or self.config.get(CONF_SCHEDULE_ENTITY)
+        schedule_entity = self._get_config_value(CONF_SCHEDULE_ENTITY, None)
         
         if not schedule_entity:
             self.schedule_mode = "comfort"
@@ -490,14 +624,12 @@ class SmartClimateCoordinator:
             return "off", base_temp, "Schedule off"
         
         if avg_house_temp is not None:
+            limit = self.max_house_temp
             if self.last_avg_house_over_limit:
-                if avg_house_temp > (self.max_house_temp - 0.5):
-                    return "off", base_temp, "House temp limit"
-            elif avg_house_temp > self.max_house_temp:
-                self.last_avg_house_over_limit = True
+                limit -= 0.5
+            self.last_avg_house_over_limit = avg_house_temp > limit
+            if self.last_avg_house_over_limit:
                 return "off", base_temp, "House temp limit"
-            else:
-                self.last_avg_house_over_limit = False
         
         if room_temp is None:
             return "off", base_temp, "No room temp data"
@@ -507,11 +639,13 @@ class SmartClimateCoordinator:
         turn_off_temp = base_temp + self.deadband_above
         
         if room_temp <= turn_on_temp:
-            return "on", base_temp, f"Heating needed ({room_temp:.1f}°C <= {turn_on_temp:.1f}°C)"
+            rule = "on", f"Heating needed ({room_temp:.1f}°C <= {turn_on_temp:.1f}°C)"
         elif room_temp >= turn_off_temp:
-            return "off", base_temp, f"Too hot ({room_temp:.1f}°C >= {turn_off_temp:.1f}°C)"
+            rule = "off", f"Too hot ({room_temp:.1f}°C >= {turn_off_temp:.1f}°C)"
         else:
-            return self.current_action, base_temp, "In deadband"
+            rule = self.current_action, "In deadband"
+        action, reason = self.ai.apply(*rule, room_temp, base_temp, "heat")
+        return action, base_temp, reason
     
     async def _calculate_cooling_control(
         self, room_temp: Optional[float], base_temp: float, door_open: bool
@@ -532,29 +666,33 @@ class SmartClimateCoordinator:
         turn_off_temp = base_temp - self.deadband_below  # Stop when BELOW target
         
         if room_temp >= turn_on_temp:
-            return "on", base_temp, f"Cooling needed ({room_temp:.1f}°C >= {turn_on_temp:.1f}°C)"
+            rule = "on", f"Cooling needed ({room_temp:.1f}°C >= {turn_on_temp:.1f}°C)"
         elif room_temp <= turn_off_temp:
-            return "off", base_temp, f"Too cold ({room_temp:.1f}°C <= {turn_off_temp:.1f}°C)"
+            rule = "off", f"Too cold ({room_temp:.1f}°C <= {turn_off_temp:.1f}°C)"
         else:
-            return self.current_action, base_temp, "In deadband"
+            rule = self.current_action, "In deadband"
+        action, reason = self.ai.apply(*rule, room_temp, base_temp, "cool")
+        return action, base_temp, reason
     
     async def _control_heat_pump_directly(self, action: str, temperature: Optional[float], hvac_mode: str) -> None:
         """Control the heat pump entity directly."""
-        # Check if we need to send a command
-        if action == self.last_sent_action and temperature == self.last_sent_temperature and hvac_mode == self.last_sent_hvac_mode:
-            return
-            
         heat_pump_state = self.hass.states.get(self.heat_pump_entity_id)
         if not heat_pump_state:
             _LOGGER.error(f"Heat pump entity {self.heat_pump_entity_id} not found")
+            return
+        if heat_pump_state.state == "unavailable":
             return
             
         current_hvac_mode = heat_pump_state.state
         current_temp = heat_pump_state.attributes.get('temperature')
         
-        self.last_sent_action = action
-        self.last_sent_temperature = temperature
-        self.last_sent_hvac_mode = hvac_mode
+        # Skip only if we already sent this command and the heat pump has not
+        # changed since. Comparing with what it reported (not with what we sent)
+        # avoids endless re-sends to devices that round the temperature.
+        command = (action, temperature, hvac_mode)
+        last_command = (self.last_sent_action, self.last_sent_temperature, self.last_sent_hvac_mode)
+        if command == last_command and (current_hvac_mode, current_temp) == self.last_seen_state:
+            return
         
         if action == "on" and temperature is not None:
             if current_hvac_mode != hvac_mode or current_temp != temperature:
@@ -579,6 +717,11 @@ class SmartClimateCoordinator:
                     {"entity_id": self.heat_pump_entity_id},
                     blocking=True,
                 )
+        
+        # Recorded only after the service call succeeded, so failures are retried
+        self.last_sent_action, self.last_sent_temperature, self.last_sent_hvac_mode = command
+        state = self.hass.states.get(self.heat_pump_entity_id)
+        self.last_seen_state = (state.state, state.attributes.get('temperature')) if state else None
     
     async def _verify_heat_pump_with_contact_sensor(self) -> None:
         """Verify heat pump is actually running using contact sensor."""
@@ -650,6 +793,7 @@ class SmartClimateCoordinator:
         _LOGGER.info(f"Smart climate control releasing control of {self.heat_pump_entity_id}")
         
         heat_pump_state = self.hass.states.get(self.heat_pump_entity_id)
+        self.last_command = ("off", "rules", "smart control released", dt_util.utcnow())
         if heat_pump_state and heat_pump_state.state != "off":
             _LOGGER.info(f"Turning off heat pump {self.heat_pump_entity_id}")
             await self.hass.services.async_call(
@@ -727,13 +871,7 @@ class SmartClimateCoordinator:
         _LOGGER.info(f"Smart control {'enabled' if enable else 'disabled'}")
         self.smart_control_enabled = enable
         
-        await self.store.async_save({
-            "comfort_temp": self.comfort_temp,
-            "eco_temp": self.eco_temp,
-            "boost_temp": self.boost_temp,
-            "cooling_temp": self.cooling_temp,
-            "smart_control_enabled": self.smart_control_enabled,
-        })
+        await self.async_save_state()
         
         if not enable:
             await self._release_control()
@@ -760,12 +898,6 @@ class SmartClimateCoordinator:
         self.boost_temp = DEFAULT_BOOST_TEMP
         self.cooling_temp = DEFAULT_COOLING_TEMP
         
-        await self.store.async_save({
-            "comfort_temp": self.comfort_temp,
-            "eco_temp": self.eco_temp,
-            "boost_temp": self.boost_temp,
-            "cooling_temp": self.cooling_temp,
-            "smart_control_enabled": self.smart_control_enabled,
-        })
+        await self.async_save_state()
         
         await self.async_update()

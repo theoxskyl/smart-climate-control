@@ -60,6 +60,24 @@ Simplified cooling with:
 
 **Why simplified cooling?** Most cooling needs are straightforward - just maintain a comfortable temperature when it's hot. The advanced features like schedules and sleep modes are more useful for heating optimization.
 
+## 🔀 Allowed modes
+
+Choose **Heating and cooling**, **Heating only** or **Cooling only** at setup or in the options. Switches and temperatures of a mode that is not allowed become unavailable. With both, you switch between them with **Force Cooling Mode**.
+
+## 🤖 OpenAI (optional)
+
+Set it up in the integration options (gear icon):
+
+- **Off** (default): only the rules below.
+- **Advisory**: the AI decision is shown in `sensor.smart_climate_ai_decision` and nothing else changes.
+- **Control**: the AI decides on/off. Door, presence, schedule-off, house limit and Force Comfort still win, and the AI is ignored once the room is 1.5°C past the target. If a request fails or the decision is older than two intervals, the normal deadband rules apply.
+
+Sent to OpenAI: day and time, mode, temperatures, schedule and sleep state, hourly temperature history (needs the `recorder` integration) and recent on/off events. No entity names. Each request is billed to your API key, which Home Assistant stores unencrypted in its `.storage` folder.
+
+## 📒 On/off log
+
+Every time the heat pump turns on or off it is recorded with the time, source (`rules`, `ai` or `external`) and reason, in the Logbook and in the `events` attribute of `sensor.smart_climate_last_turned_on` (20 most recent; 500 kept). `sensor.smart_climate_runtime_24h` shows the hours it ran.
+
 ## 📋 Prerequisites
 
 - Home Assistant 2024.1.0 or newer
